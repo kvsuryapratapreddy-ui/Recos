@@ -1,32 +1,74 @@
-def evaluate_collaborative_filtering(model, train_ratings, test_ratings):
+import pandas as pd
+
+
+def compute_damped_movie_means(train_ratings, damping=10.0):
+    """
+    Compute Bayesian/damped movie means shrunk toward the global mean.
+    Formula: (sum_of_ratings + damping * global_mean) / (count + damping)
+    """
+    global_mean = train_ratings["rating"].mean()
+    movie_stats = train_ratings.groupby("movieId")["rating"].agg(["sum", "count"])
+    return (movie_stats["sum"] + damping * global_mean) / (
+        movie_stats["count"] + damping
+    )
+
+
+def collect_eligible_predictions(model, train_ratings, test_ratings, damping=10.0):
+    """
+    Run CF predictions once on eligible test rows (known user and known movie)
+    alongside baseline predictions so downstream metrics share one consistent pass.
+    """
+    global_mean = float(train_ratings["rating"].mean())
+    damped_means = compute_damped_movie_means(train_ratings, damping=damping)
+
+    known_users = set(model.train_matrix.index)
+    known_movies = set(model.train_matrix.columns)
+
+    records = []
+    for row in test_ratings.itertuples(index=False):
+        if row.userId not in known_users or row.movieId not in known_movies:
+            continue
+
+        cf_pred = model.predict_rating(row.userId, row.movieId)
+        records.append(
+            {
+                "userId": row.userId,
+                "movieId": row.movieId,
+                "actual": float(row.rating),
+                "cf_pred": cf_pred,
+                "movie_mean_pred": float(model.movie_means.loc[row.movieId]),
+                "damped_movie_pred": float(damped_means.loc[row.movieId]),
+                "global_mean_pred": global_mean,
+            }
+        )
+
+    return pd.DataFrame(records)
+
+
+def evaluate_collaborative_filtering(model, train_ratings, test_ratings, predictions_df=None):
     """
     Evaluate CF only on test rows where both user and movie exist in training.
     Baseline MAE is calculated on exactly the same successful CF predictions.
     """
-    successful = []
-    eligible_count = 0
-    unpredictable_count = 0
+    if predictions_df is None:
+        predictions_df = collect_eligible_predictions(model, train_ratings, test_ratings)
 
-    for row in test_ratings.itertuples(index=False):
-        user_id = row.userId
-        movie_id = row.movieId
-        actual = row.rating
+    eligible_count = len(predictions_df)
+    if eligible_count == 0:
+        return {
+            "eligible": 0,
+            "successful": 0,
+            "unpredictable": 0,
+            "coverage_percent": 0.0,
+            "cf_mae": None,
+            "global_baseline_mae_on_cf_cases": None,
+        }
 
-        if user_id not in model.train_matrix.index:
-            continue
-        if movie_id not in model.train_matrix.columns:
-            continue
+    successful_df = predictions_df.dropna(subset=["cf_pred"])
+    successful_count = len(successful_df)
+    unpredictable_count = eligible_count - successful_count
 
-        eligible_count += 1
-        predicted = model.predict_rating(user_id, movie_id)
-
-        if predicted is None:
-            unpredictable_count += 1
-            continue
-
-        successful.append((actual, predicted))
-
-    if not successful:
+    if successful_count == 0:
         return {
             "eligible": eligible_count,
             "successful": 0,
@@ -36,105 +78,101 @@ def evaluate_collaborative_filtering(model, train_ratings, test_ratings):
             "global_baseline_mae_on_cf_cases": None,
         }
 
-    global_mean = train_ratings["rating"].mean()
-    cf_errors = [abs(actual - predicted) for actual, predicted in successful]
-    baseline_errors = [
-        abs(actual - global_mean) for actual, _ in successful
-    ]
+    cf_mae = float((successful_df["actual"] - successful_df["cf_pred"]).abs().mean())
+    baseline_mae = float(
+        (successful_df["actual"] - successful_df["global_mean_pred"]).abs().mean()
+    )
 
     return {
         "eligible": eligible_count,
-        "successful": len(successful),
+        "successful": successful_count,
         "unpredictable": unpredictable_count,
-        "coverage_percent": 100 * len(successful) / eligible_count,
-        "cf_mae": sum(cf_errors) / len(cf_errors),
-        "global_baseline_mae_on_cf_cases": (
-            sum(baseline_errors) / len(baseline_errors)
-        ),
+        "coverage_percent": 100.0 * successful_count / eligible_count,
+        "cf_mae": cf_mae,
+        "global_baseline_mae_on_cf_cases": baseline_mae,
     }
 
 
-def evaluate_movie_mean_baseline(model, train_ratings, test_ratings):
-    """Compare movie-mean and global-mean MAE on eligible test rows."""
-    global_mean = train_ratings["rating"].mean()
-    movie_errors = []
-    global_errors = []
+def evaluate_movie_mean_baseline(model, train_ratings, test_ratings, predictions_df=None):
+    """Compare raw movie-mean, damped movie-mean, and global-mean MAE on eligible test rows."""
+    if predictions_df is None:
+        predictions_df = collect_eligible_predictions(model, train_ratings, test_ratings)
 
-    for row in test_ratings.itertuples(index=False):
-        if row.userId not in model.train_matrix.index:
-            continue
-        if row.movieId not in model.train_matrix.columns:
-            continue
-
-        movie_prediction = model.movie_means.loc[row.movieId]
-        movie_errors.append(abs(row.rating - movie_prediction))
-        global_errors.append(abs(row.rating - global_mean))
-
-    if not movie_errors:
-        return {"eligible": 0, "movie_mean_mae": None, "global_mean_mae": None}
-
-    return {
-        "eligible": len(movie_errors),
-        "movie_mean_mae": sum(movie_errors) / len(movie_errors),
-        "global_mean_mae": sum(global_errors) / len(global_errors),
-    }
-
-
-def evaluate_fallbacks(model, train_ratings, test_ratings):
-    """Compare fallback errors only where CF cannot produce a prediction."""
-    global_mean = train_ratings["rating"].mean()
-    movie_errors = []
-    global_errors = []
-
-    for row in test_ratings.itertuples(index=False):
-        if row.userId not in model.train_matrix.index:
-            continue
-        if row.movieId not in model.train_matrix.columns:
-            continue
-
-        prediction = model.predict_rating(row.userId, row.movieId)
-        if prediction is not None:
-            continue
-
-        movie_prediction = model.movie_means.loc[row.movieId]
-        movie_errors.append(abs(row.rating - movie_prediction))
-        global_errors.append(abs(row.rating - global_mean))
-
-    if not movie_errors:
+    if predictions_df.empty:
         return {
-            "unpredicted": 0,
+            "eligible": 0,
             "movie_mean_mae": None,
+            "damped_movie_mean_mae": None,
             "global_mean_mae": None,
         }
 
     return {
-        "unpredicted": len(movie_errors),
-        "movie_mean_mae": sum(movie_errors) / len(movie_errors),
-        "global_mean_mae": sum(global_errors) / len(global_errors),
+        "eligible": len(predictions_df),
+        "movie_mean_mae": float(
+            (predictions_df["actual"] - predictions_df["movie_mean_pred"]).abs().mean()
+        ),
+        "damped_movie_mean_mae": float(
+            (predictions_df["actual"] - predictions_df["damped_movie_pred"]).abs().mean()
+        ),
+        "global_mean_mae": float(
+            (predictions_df["actual"] - predictions_df["global_mean_pred"]).abs().mean()
+        ),
     }
 
 
-def evaluate_hybrid_model(model, train_ratings, test_ratings):
-    """Use CF when possible and global mean otherwise."""
-    global_mean = train_ratings["rating"].mean()
-    errors = []
-    eligible_count = 0
+def evaluate_fallbacks(model, train_ratings, test_ratings, predictions_df=None):
+    """Compare fallback errors only where CF cannot produce a prediction."""
+    if predictions_df is None:
+        predictions_df = collect_eligible_predictions(model, train_ratings, test_ratings)
 
-    for row in test_ratings.itertuples(index=False):
-        if row.userId not in model.train_matrix.index:
-            continue
-        if row.movieId not in model.train_matrix.columns:
-            continue
-
-        eligible_count += 1
-        prediction = model.predict_rating(row.userId, row.movieId)
-
-        if prediction is None:
-            prediction = global_mean
-
-        errors.append(abs(row.rating - prediction))
+    unpredicted_df = predictions_df[predictions_df["cf_pred"].isna()]
+    if unpredicted_df.empty:
+        return {
+            "unpredicted": 0,
+            "movie_mean_mae": None,
+            "damped_movie_mean_mae": None,
+            "global_mean_mae": None,
+        }
 
     return {
-        "eligible": eligible_count,
-        "hybrid_mae": sum(errors) / len(errors) if errors else None,
+        "unpredicted": len(unpredicted_df),
+        "movie_mean_mae": float(
+            (unpredicted_df["actual"] - unpredicted_df["movie_mean_pred"]).abs().mean()
+        ),
+        "damped_movie_mean_mae": float(
+            (unpredicted_df["actual"] - unpredicted_df["damped_movie_pred"]).abs().mean()
+        ),
+        "global_mean_mae": float(
+            (unpredicted_df["actual"] - unpredicted_df["global_mean_pred"]).abs().mean()
+        ),
+    }
+
+
+def evaluate_hybrid_model(model, train_ratings, test_ratings, predictions_df=None):
+    """Compare CF with global-mean fallback vs. CF with damped movie-mean fallback."""
+    if predictions_df is None:
+        predictions_df = collect_eligible_predictions(model, train_ratings, test_ratings)
+
+    if predictions_df.empty:
+        return {
+            "eligible": 0,
+            "hybrid_mae": None,
+            "hybrid_damped_fallback_mae": None,
+        }
+
+    global_fallback_preds = predictions_df["cf_pred"].fillna(
+        predictions_df["global_mean_pred"]
+    )
+    damped_fallback_preds = predictions_df["cf_pred"].fillna(
+        predictions_df["damped_movie_pred"]
+    )
+
+    return {
+        "eligible": len(predictions_df),
+        "hybrid_mae": float(
+            (predictions_df["actual"] - global_fallback_preds).abs().mean()
+        ),
+        "hybrid_damped_fallback_mae": float(
+            (predictions_df["actual"] - damped_fallback_preds).abs().mean()
+        ),
     }
