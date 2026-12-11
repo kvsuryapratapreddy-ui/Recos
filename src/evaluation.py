@@ -1,4 +1,5 @@
 import pandas as pd
+import numpy as np
 
 
 def compute_damped_movie_means(train_ratings, damping=10.0):
@@ -175,4 +176,72 @@ def evaluate_hybrid_model(model, train_ratings, test_ratings, predictions_df=Non
         "hybrid_damped_fallback_mae": float(
             (predictions_df["actual"] - damped_fallback_preds).abs().mean()
         ),
+    }
+
+def evaluate_top_n_ranking(
+    model,
+    test_ratings,
+    k=10,
+    relevance_threshold=4.0,
+    train_ratings=None,
+    user_margin=0.25,
+):
+    """
+    Evaluate Top-K ranking quality (Precision@K, Recall@K, NDCG@K) using either
+    a fixed relevance_threshold or a user-personalized threshold
+    min(relevance_threshold, train_user_mean + user_margin).
+    """
+    precisions = []
+    recalls = []
+    ndcgs = []
+
+    train_user_means = (
+        train_ratings.groupby("userId")["rating"].mean()
+        if train_ratings is not None
+        else None
+    )
+
+    for user_id, user_df in test_ratings.groupby("userId"):
+        if train_user_means is not None and user_id in train_user_means.index:
+            user_threshold = min(
+                relevance_threshold,
+                float(train_user_means.loc[user_id]) + user_margin,
+            )
+        else:
+            user_threshold = relevance_threshold
+
+        relevant_items = set(
+            user_df.loc[user_df["rating"] >= user_threshold, "movieId"]
+        )
+        if not relevant_items:
+            continue
+
+        scored = []
+        for row in user_df.itertuples(index=False):
+            pred = model.predict_rating(user_id, row.movieId)
+            if pred is not None:
+                scored.append((row.movieId, pred))
+
+        if not scored:
+            continue
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        top_k = scored[:k]
+
+        hits = [1 if movie_id in relevant_items else 0 for movie_id, _ in top_k]
+        num_hits = sum(hits)
+
+        precisions.append(num_hits / len(top_k))
+        recalls.append(num_hits / len(relevant_items))
+
+        dcg = sum(rel / np.log2(rank + 1) for rank, rel in enumerate(hits, start=1))
+        ideal_hits = min(len(relevant_items), len(top_k))
+        idcg = sum(1.0 / np.log2(rank + 1) for rank in range(1, ideal_hits + 1))
+        ndcgs.append(dcg / idcg if idcg > 0 else 0.0)
+
+    return {
+        "evaluated_users": len(precisions),
+        f"precision_at_{k}": float(np.mean(precisions)),
+        f"recall_at_{k}": float(np.mean(recalls)),
+        f"ndcg_at_{k}": float(np.mean(ndcgs)),
     }
