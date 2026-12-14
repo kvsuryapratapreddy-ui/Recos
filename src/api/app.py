@@ -8,8 +8,12 @@ import joblib
 from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request
 
 SRC_DIR = Path(__file__).resolve().parents[1]
+
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+
+PROJECT_ROOT = SRC_DIR.parent
+MODEL_ARTIFACT_PATH = PROJECT_ROOT / "models" / "hybrid_recommender.joblib"
 
 from data_processing import load_data
 from collaborative_filtering import (
@@ -27,9 +31,9 @@ from api.schemas import (
 )
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Train and cache the 3-way hybrid recommender once at server startup."""
+
+def _build_and_save_bundle() -> dict:
+    """Train the 3-way hybrid recommender and save the bundle to models/."""
     ratings, movies = load_data()
 
     user_model = UserBasedCollaborativeFiltering(
@@ -58,11 +62,31 @@ async def lifespan(app: FastAPI):
         weights=(0.60, 0.20, 0.20),
     )
 
-    app.state.hybrid_model = hybrid_model
-    app.state.movies = movies
-    app.state.movie_lookup = movies.set_index("movieId")[["title", "genres"]].to_dict("index")
-    app.state.damped_movie_means = content_model.damped_movie_means
-    app.state.warm_movie_ids = set(hybrid_model.train_matrix.columns)
+    bundle = {
+        "hybrid_model": hybrid_model,
+        "movies": movies,
+        "movie_lookup": movies.set_index("movieId")[["title", "genres"]].to_dict("index"),
+        "damped_movie_means": content_model.damped_movie_means,
+        "warm_movie_ids": set(hybrid_model.train_matrix.columns),
+    }
+    MODEL_ARTIFACT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, MODEL_ARTIFACT_PATH, compress=3)
+    return bundle
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Load cached hybrid bundle from disk, or train and cache it once at startup."""
+    if MODEL_ARTIFACT_PATH.exists():
+        bundle = joblib.load(MODEL_ARTIFACT_PATH)
+    else:
+        bundle = _build_and_save_bundle()
+
+    app.state.hybrid_model = bundle["hybrid_model"]
+    app.state.movies = bundle["movies"]
+    app.state.movie_lookup = bundle["movie_lookup"]
+    app.state.damped_movie_means = bundle["damped_movie_means"]
+    app.state.warm_movie_ids = bundle["warm_movie_ids"]
 
     yield
 
@@ -107,27 +131,7 @@ def get_recommendations(
 ) -> RecommendationResponse:
     state = _get_state(request)
     model = state.hybrid_model
-
-    if user_id not in model.train_matrix.index:
-        # Cold-start user fallback: serve top Bayesian-damped popular movies
-        top_popular = state.damped_movie_means.sort_values(ascending=False).head(limit)
-        items = [
-            MovieRecommendation(
-                movie_id=int(mid),
-                title=state.movie_lookup[mid]["title"],
-                genres=state.movie_lookup[mid]["genres"],
-                predicted_rating=round(float(score), 4),
-                supporting_neighbors=0,
-            )
-            for mid, score in top_popular.items()
-            if mid in state.movie_lookup
-        ]
-        return RecommendationResponse(
-            user_id=user_id,
-            cold_start_user=True,
-            count=len(items),
-            recommendations=items,
-        )
+    cold_user = user_id not in model.train_matrix.index
 
     recs_df = recommend_movies(
         model=model,
@@ -149,11 +153,10 @@ def get_recommendations(
     ]
     return RecommendationResponse(
         user_id=user_id,
-        cold_start_user=False,
+        cold_start_user=cold_user,
         count=len(items),
         recommendations=items,
     )
-
 
 @app.get("/predict", response_model=RatingPredictionResponse)
 def predict_single_rating(

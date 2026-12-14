@@ -1,2 +1,14 @@
-/recos_env
-/src/_pycache_
+# Virtual environment
+recos_env/
+venv/
+.env/
+
+# Python cache
+
+src/__pycache__/
+*.pyc
+src/api/__pycache__/
+
+models/*.joblib
+
+data/
