@@ -15,10 +15,19 @@ def recommend_movies(
     Returns a DataFrame sorted by predicted rating, with the number of
     supporting neighbors shown for each recommendation.
     """
+# Handle brand-new (cold-start) users who have zero ratings in train_matrix
     if target_user_id not in model.train_matrix.index:
-        raise ValueError(
-            f"User {target_user_id} is not present in the training data."
-        )
+        damped_means = model.content_model.damped_movie_means
+        top_movies = damped_means.sort_values(ascending=False).head(number_of_recommendations)
+
+        cold_df = pd.DataFrame({
+            "movieId": top_movies.index,
+            "predicted_rating": top_movies.values,
+            "supporting_neighbors": 0,
+        })
+        return cold_df.merge(movies, on="movieId", how="left")[
+            ["movieId", "title", "genres", "predicted_rating", "supporting_neighbors"]
+        ]
 
     user_ratings = model.train_matrix.loc[target_user_id]
     unrated_movie_ids = user_ratings[user_ratings.isna()].index
