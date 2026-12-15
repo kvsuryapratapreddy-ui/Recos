@@ -8,14 +8,14 @@ def recommend_movies(
     number_of_recommendations=10,
     number_of_neighbors=20,
     min_neighbors=3,
+    candidate_pool_size=500,
 ):
     """
-    Recommend unrated movies for a user.
-
-    Returns a DataFrame sorted by predicted rating, with the number of
-    supporting neighbors shown for each recommendation.
+    Two-stage hybrid recommender:
+      Stage 1: Fast vectorized filtering & candidate retrieval.
+      Stage 2: Full 3-way hybrid re-ranking on top candidates.
     """
-# Handle brand-new (cold-start) users who have zero ratings in train_matrix
+    # Handle brand-new (cold-start) users who have zero ratings in train_matrix
     if target_user_id not in model.train_matrix.index:
         damped_means = model.content_model.damped_movie_means
         top_movies = damped_means.sort_values(ascending=False).head(number_of_recommendations)
@@ -32,9 +32,31 @@ def recommend_movies(
     user_ratings = model.train_matrix.loc[target_user_id]
     unrated_movie_ids = user_ratings[user_ratings.isna()].index
 
+    # Stage 1A: Exact lossless filter — movies with < min_neighbors total ratings
+    # can never satisfy min_neighbors supporting neighbors.
+    rating_counts = model.train_matrix[unrated_movie_ids].notna().sum(axis=0)
+    eligible_movie_ids = rating_counts[rating_counts >= min_neighbors].index
+
+    # Stage 1B: Fast candidate pool selection using precomputed Bayesian-damped scores
+    if candidate_pool_size is not None and len(eligible_movie_ids) > candidate_pool_size:
+        candidate_scores = (
+            model.content_model.damped_movie_means
+            .reindex(eligible_movie_ids)
+            .fillna(0.0)
+        )
+        candidate_movie_ids = (
+            candidate_scores
+            .sort_values(ascending=False)
+            .head(candidate_pool_size)
+            .index
+        )
+    else:
+        candidate_movie_ids = eligible_movie_ids
+
+    # Stage 2: Full 3-way hybrid re-ranking on the candidate pool
     predictions = []
 
-    for movie_id in unrated_movie_ids:
+    for movie_id in candidate_movie_ids:
         predicted_rating = model.predict_rating(
             target_user_id=target_user_id,
             movie_id=movie_id,

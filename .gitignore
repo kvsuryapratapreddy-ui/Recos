@@ -11,4 +11,5 @@ src/api/__pycache__/
 
 models/*.joblib
 
-data/
+data/tags.csv
+data/links.csv

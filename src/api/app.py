@@ -6,6 +6,7 @@ from typing import Annotated
 import joblib
 
 from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request
+from fastapi.responses import RedirectResponse
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 
@@ -108,6 +109,9 @@ def _get_state(request: Request):
         raise HTTPException(status_code=503, detail="Recommender model is not initialized.")
     return request.app.state
 
+@app.get("/", include_in_schema=False)
+def root():
+    return RedirectResponse(url="/docs")
 
 @app.get("/health", response_model=HealthResponse)
 def health_check(request: Request) -> HealthResponse:
